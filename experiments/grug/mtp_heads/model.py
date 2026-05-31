@@ -161,15 +161,16 @@ class Block(eqx.Module):
 
 class Transformer(eqx.Module):
     token_embed: jax.Array
-    output_proj: jax.Array  # [D, V] — main NTP head (decode path)
-    aux_output_projs: jax.Array | None  # [K, D, V] — auxiliary MTP heads, or None if K=0
+    output_proj: jax.Array  # [D, V] — shared unembedding (NTP + aux heads)
     blocks: tuple[Block, ...]
     final_norm: RMSNorm
+    mtp_blocks: tuple[Block, ...] | None  # K independent transformer blocks, one per MTP head
+    mtp_norms: tuple[RMSNorm, ...] | None  # K independent RMSNorms, one per MTP head
     config: GrugModelConfig = eqx.field(static=True)
 
     @staticmethod
     def init(cfg: GrugModelConfig, *, key: PRNGKeyArray) -> "Transformer":
-        num_keys = cfg.num_layers + 2 + (1 if cfg.num_mtp_heads > 0 else 0)
+        num_keys = cfg.num_layers + 2 + cfg.num_mtp_heads
         keys = random.split(key, num_keys)
         embed_key, out_key = keys[0], keys[1]
         block_keys = keys[2 : cfg.num_layers + 2]
@@ -181,18 +182,20 @@ class Transformer(eqx.Module):
         blocks = tuple(Block.init(cfg, key=layer_key) for layer_key in block_keys)
         final_norm = RMSNorm.init(cfg.hidden_dim, cfg.layer_norm_eps)
 
-        aux_output_projs = None
+        mtp_blocks = None
+        mtp_norms = None
         if cfg.num_mtp_heads > 0:
-            aux_key = keys[cfg.num_layers + 2]
-            aux_raw = _init_weight(aux_key, (cfg.num_mtp_heads, cfg.hidden_dim, cfg.vocab_size), cfg.initializer_std)
-            aux_output_projs = reshard(aux_raw, P(None, Plm_head[0], Plm_head[1]))
+            mtp_keys = keys[cfg.num_layers + 2:]
+            mtp_blocks = tuple(Block.init(cfg, key=k) for k in mtp_keys)
+            mtp_norms = tuple(RMSNorm.init(cfg.hidden_dim, cfg.layer_norm_eps) for _ in range(cfg.num_mtp_heads))
 
         return Transformer(
             token_embed=token_embed,
             output_proj=output_proj,
-            aux_output_projs=aux_output_projs,
             blocks=blocks,
             final_norm=final_norm,
+            mtp_blocks=mtp_blocks,
+            mtp_norms=mtp_norms,
             config=cfg,
         )
 
@@ -236,13 +239,15 @@ class Transformer(eqx.Module):
         loss_dtype: jnp.dtype = jnp.float32,
         mtp_lambda: float = 0.0,
     ) -> jax.Array:
-        """Compute NTP loss + optional auxiliary MTP head losses.
+        """Compute NTP loss + optional Gloeckle MTP head losses.
 
-        Args:
-            mtp_lambda: Weight on the auxiliary head loss. 0.0 disables MTP
-                (used for eval). Total = L_ntp + mtp_lambda * mean(aux_losses).
+        Each MTP head is a full transformer block that transforms the trunk's
+        final hidden state, then decodes through the shared output_proj.
+        Head k predicts offset k+2. Total = L_ntp + mtp_lambda * mean(aux_losses).
         """
         hidden = self(token_ids, mask=mask)
+        if mask is None:
+            mask = AttentionMask.causal()
         labels = jnp.concatenate([token_ids[:, 1:], token_ids[:, :1] * 0], axis=1).astype(jnp.int32)
         loss_weight_f = loss_weight.astype(loss_dtype)
 
@@ -267,14 +272,18 @@ class Transformer(eqx.Module):
             dtype=loss_dtype,
         )
 
-        if mtp_lambda == 0.0 or self.aux_output_projs is None:
+        if mtp_lambda == 0.0 or self.mtp_blocks is None:
             return ntp_loss
 
-        # Auxiliary heads: head k predicts token at offset k+2.
         K = self.config.num_mtp_heads
         aux_loss_sum = jnp.zeros((), dtype=loss_dtype)
         for k in range(K):
             offset = k + 2
+            # Each MTP head: transformer block + norm on trunk hidden state.
+            with jax.named_scope(f"mtp_head_{k}"):
+                head_hidden = self.mtp_blocks[k](hidden, mask)
+                head_hidden = self.mtp_norms[k](head_hidden)
+
             labels_k = jnp.concatenate(
                 [token_ids[:, offset:], token_ids[:, :offset] * 0], axis=1
             ).astype(jnp.int32)
@@ -283,10 +292,9 @@ class Transformer(eqx.Module):
             )
             weight_k = loss_weight_f * mask_k
 
-            head_proj = self.aux_output_projs[k]  # [D, V]
             aux_loss_k = fused_linear_softmax_cross_entropy_loss(
-                hidden,
-                head_proj,
+                head_hidden,
+                self.output_proj,
                 labels_k,
                 weight=weight_k,
                 reduction=reduction,
