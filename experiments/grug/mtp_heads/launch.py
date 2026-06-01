@@ -233,7 +233,7 @@ def _build_launch_for_variant(variant: str) -> GrugBaseLaunchConfig:
         resources=versioned(_GRUG_MTP_HEADS_RESOURCES),
         steps=versioned(2_000),
         batch_size=versioned(512),
-        seed=versioned(0),
+        seed=versioned(1),
         mp=versioned("params=float32,compute=bfloat16,output=bfloat16"),
         tracker=WandbConfig(
             project="marin",
