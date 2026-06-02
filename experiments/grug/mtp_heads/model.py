@@ -262,27 +262,29 @@ class Transformer(eqx.Module):
                 dtype=loss_dtype,
             )
 
-        ntp_loss = fused_linear_softmax_cross_entropy_loss(
-            hidden,
-            self.output_proj,
-            labels,
-            weight=loss_weight_f,
-            reduction=reduction,
-            logsumexp_weight=logsumexp_weight,
-            dtype=loss_dtype,
-        )
-
         if mtp_lambda == 0.0 or self.mtp_blocks is None:
-            return ntp_loss
+            return fused_linear_softmax_cross_entropy_loss(
+                hidden,
+                self.output_proj,
+                labels,
+                weight=loss_weight_f,
+                reduction=reduction,
+                logsumexp_weight=logsumexp_weight,
+                dtype=loss_dtype,
+            )
 
+        # Compute all MTP head hidden states, then do one batched CE pass.
         K = self.config.num_mtp_heads
-        aux_loss_sum = jnp.zeros((), dtype=loss_dtype)
+        all_hidden = [hidden]
+        all_labels = [labels]
+        all_weights = [loss_weight_f]
+
         for k in range(K):
             offset = k + 2
-            # Each MTP head: transformer block + norm on trunk hidden state.
             with jax.named_scope(f"mtp_head_{k}"):
                 head_hidden = self.mtp_blocks[k](hidden, mask)
                 head_hidden = self.mtp_norms[k](head_hidden)
+            all_hidden.append(head_hidden)
 
             labels_k = jnp.concatenate(
                 [token_ids[:, offset:], token_ids[:, :offset] * 0], axis=1
@@ -290,21 +292,38 @@ class Transformer(eqx.Module):
             mask_k = jnp.concatenate(
                 [loss_weight_f[:, offset:] * 0 + 1.0, loss_weight_f[:, :offset] * 0], axis=1
             )
-            weight_k = loss_weight_f * mask_k
+            all_labels.append(labels_k)
+            all_weights.append(loss_weight_f * mask_k)
 
-            aux_loss_k = fused_linear_softmax_cross_entropy_loss(
-                head_hidden,
-                self.output_proj,
-                labels_k,
-                weight=weight_k,
-                reduction=reduction,
-                logsumexp_weight=None,
-                dtype=loss_dtype,
-            )
-            aux_loss_sum = aux_loss_sum + aux_loss_k
+        # Single fused CE over [NTP + K heads] concatenated along batch dim.
+        cat_hidden = jnp.concatenate(all_hidden, axis=0)   # [(1+K)*B, S, D]
+        cat_labels = jnp.concatenate(all_labels, axis=0)   # [(1+K)*B, S]
+        cat_weights = jnp.concatenate(all_weights, axis=0) # [(1+K)*B, S]
 
-        aux_loss_mean = aux_loss_sum / K
-        return ntp_loss + mtp_lambda * aux_loss_mean
+        cat_loss = fused_linear_softmax_cross_entropy_loss(
+            cat_hidden,
+            self.output_proj,
+            cat_labels,
+            weight=cat_weights,
+            reduction="none",
+            logsumexp_weight=logsumexp_weight,
+            dtype=loss_dtype,
+        )  # [(1+K)*B, S]
+
+        B = hidden.shape[0]
+        ntp_loss_per_pos = cat_loss[:B]
+        aux_loss_per_pos = cat_loss[B:]
+
+        # NTP: weighted mean
+        ntp_weight_sum = jnp.sum(all_weights[0])
+        ntp_loss = jnp.sum(ntp_loss_per_pos) / jnp.where(ntp_weight_sum != 0, ntp_weight_sum, 1.0)
+
+        # Aux: weighted mean across all K heads
+        aux_weight_cat = jnp.concatenate(all_weights[1:], axis=0)
+        aux_weight_sum = jnp.sum(aux_weight_cat)
+        aux_loss = jnp.sum(aux_loss_per_pos) / jnp.where(aux_weight_sum != 0, aux_weight_sum, 1.0)
+
+        return ntp_loss + mtp_lambda * aux_loss
 
 
 def _init_weight(key: PRNGKeyArray, shape: tuple[int, ...], std: float) -> Float[Array, "..."]:
