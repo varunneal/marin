@@ -210,7 +210,7 @@ grug_base_launch = GrugBaseLaunchConfig(
     resources=versioned(_GRUG_BASE_RESOURCES),
     steps=versioned(2_000),
     batch_size=versioned(512),
-    seed=versioned(0),
+    seed=versioned(5),
     mp=versioned("params=float32,compute=bfloat16,output=bfloat16"),
     tracker=WandbConfig(
         project="marin",

@@ -203,26 +203,28 @@ def train_grug(
 # scheduled). Same object on both sides avoids drift.
 _GRUG_MTP_BOW_RESOURCES = ResourceConfig.with_tpu("v5p-8")
 
-# --- MTP schedule variants ---
+# --- MTP schedule variants (5000 steps) ---
 
 MTP_BASELINE = MtpSchedule(phases=(
     MtpSchedulePhase(until_step=-1, offsets=(1,), weight_power=1.0),
 ))
 
-MTP_DECAY = MtpSchedule(phases=(
-    MtpSchedulePhase(until_step=1200, offsets=(1, 2, 3), weight_power=1.0),
-    MtpSchedulePhase(until_step=1600, offsets=(1, 2), weight_power=1.0),
+# r=0.2: 1000 steps MTP, 4000 recovery
+MTP_SHORT = MtpSchedule(phases=(
+    MtpSchedulePhase(until_step=1000, offsets=(1, 2, 3), weight_power=1.0),
     MtpSchedulePhase(until_step=-1, offsets=(1,), weight_power=1.0),
 ))
 
-MTP_FLAT = MtpSchedule(phases=(
-    MtpSchedulePhase(until_step=-1, offsets=(1, 2, 3), weight_power=1.0),
+# r=0.4: 2000 steps MTP, 3000 recovery
+MTP_MEDIUM = MtpSchedule(phases=(
+    MtpSchedulePhase(until_step=2000, offsets=(1, 2, 3), weight_power=1.0),
+    MtpSchedulePhase(until_step=-1, offsets=(1,), weight_power=1.0),
 ))
 
 _VARIANTS: dict[str, tuple[str, MtpSchedule]] = {
-    "baseline": ("grug-mtp-bow-baseline", MTP_BASELINE),
-    "decay": ("grug-mtp-bow-decay", MTP_DECAY),
-    "flat": ("grug-mtp-bow-flat", MTP_FLAT),
+    "baseline": ("grug-mtp-bow-baseline-5k", MTP_BASELINE),
+    "short": ("grug-mtp-bow-short-5k", MTP_SHORT),
+    "medium": ("grug-mtp-bow-medium-5k", MTP_MEDIUM),
 }
 
 
@@ -234,7 +236,7 @@ def _build_launch_for_variant(variant: str) -> GrugBaseLaunchConfig:
         output_path=this_output_path(),
         run_id=_resolve_run_id(run_id_base),
         resources=versioned(_GRUG_MTP_BOW_RESOURCES),
-        steps=versioned(2_000),
+        steps=versioned(5_000),
         batch_size=versioned(512),
         seed=versioned(0),
         mp=versioned("params=float32,compute=bfloat16,output=bfloat16"),
@@ -276,7 +278,7 @@ def _build_launch_for_variant(variant: str) -> GrugBaseLaunchConfig:
 
 
 if __name__ == "__main__":
-    variant = os.environ.get("MTP_VARIANT", "decay")
+    variant = os.environ.get("MTP_VARIANT", "short")
     if variant not in _VARIANTS:
         raise ValueError(f"Unknown MTP_VARIANT={variant!r}. Choose from: {list(_VARIANTS.keys())}")
     launch = _build_launch_for_variant(variant)
