@@ -47,9 +47,9 @@ from levanter.utils.flop_utils import lm_flops_per_token
 from levanter.utils.jax_utils import parameter_count
 from levanter.utils.logging import LoadingTimeTrackerIterator
 
-from experiments.grug.mtp_bow.model import GrugModelConfig, Transformer
 from experiments.grug.checkpointing import restore_grug_state_from_checkpoint
 from experiments.grug.dispatch import dispatch_grug_training_run
+from experiments.grug.mtp_bow.model import GrugModelConfig, Transformer
 
 logger = logging.getLogger(__name__)
 _BACKWARD_FLOW_METRICS_KEY = "_backward_flow"
@@ -619,7 +619,9 @@ def _run_grug_local(config: GrugRunConfig) -> None:
                     last_step_duration = duration
                     levanter.tracker.log({"throughput/hook_time": time.perf_counter() - hook_start}, step=step)
                     levanter.tracker.log({"throughput/loading_time": iterator.this_load_time}, step=step)
-                    levanter.tracker.log({"mtp/num_offsets": len(mtp_offsets), "mtp/max_offset": max(mtp_offsets)}, step=step)
+                    levanter.tracker.log(
+                        {"mtp/num_offsets": len(mtp_offsets), "mtp/max_offset": max(mtp_offsets)}, step=step
+                    )
 
                     if watch_stats is not None:
                         levanter.tracker.log(watch_stats, step=step)
