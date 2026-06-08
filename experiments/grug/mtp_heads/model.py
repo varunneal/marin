@@ -185,7 +185,7 @@ class Transformer(eqx.Module):
         mtp_blocks = None
         mtp_norms = None
         if cfg.num_mtp_heads > 0:
-            mtp_keys = keys[cfg.num_layers + 2:]
+            mtp_keys = keys[cfg.num_layers + 2 :]
             mtp_blocks = tuple(Block.init(cfg, key=k) for k in mtp_keys)
             mtp_norms = tuple(RMSNorm.init(cfg.hidden_dim, cfg.layer_norm_eps) for _ in range(cfg.num_mtp_heads))
 
@@ -286,19 +286,15 @@ class Transformer(eqx.Module):
                 head_hidden = self.mtp_norms[k](head_hidden)
             all_hidden.append(head_hidden)
 
-            labels_k = jnp.concatenate(
-                [token_ids[:, offset:], token_ids[:, :offset] * 0], axis=1
-            ).astype(jnp.int32)
-            mask_k = jnp.concatenate(
-                [loss_weight_f[:, offset:] * 0 + 1.0, loss_weight_f[:, :offset] * 0], axis=1
-            )
+            labels_k = jnp.concatenate([token_ids[:, offset:], token_ids[:, :offset] * 0], axis=1).astype(jnp.int32)
+            mask_k = jnp.concatenate([loss_weight_f[:, offset:] * 0 + 1.0, loss_weight_f[:, :offset] * 0], axis=1)
             all_labels.append(labels_k)
             all_weights.append(loss_weight_f * mask_k)
 
         # Single fused CE over [NTP + K heads] concatenated along batch dim.
-        cat_hidden = jnp.concatenate(all_hidden, axis=0)   # [(1+K)*B, S, D]
-        cat_labels = jnp.concatenate(all_labels, axis=0)   # [(1+K)*B, S]
-        cat_weights = jnp.concatenate(all_weights, axis=0) # [(1+K)*B, S]
+        cat_hidden = jnp.concatenate(all_hidden, axis=0)  # [(1+K)*B, S, D]
+        cat_labels = jnp.concatenate(all_labels, axis=0)  # [(1+K)*B, S]
+        cat_weights = jnp.concatenate(all_weights, axis=0)  # [(1+K)*B, S]
 
         cat_loss = fused_linear_softmax_cross_entropy_loss(
             cat_hidden,

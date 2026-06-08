@@ -84,6 +84,30 @@ GRUG_130M_MTP_K2 = GrugModelConfig(
     num_mtp_heads=2,
 )
 
+GRUG_500M_MODEL = GrugModelConfig(
+    vocab_size=128_256,
+    hidden_dim=1024,
+    intermediate_dim=4096,
+    num_layers=12,
+    num_heads=16,
+    num_kv_heads=16,
+    max_seq_len=4096,
+    head_dim=None,
+    num_mtp_heads=0,
+)
+
+GRUG_500M_MTP_K2 = GrugModelConfig(
+    vocab_size=128_256,
+    hidden_dim=1024,
+    intermediate_dim=4096,
+    num_layers=12,
+    num_heads=16,
+    num_kv_heads=16,
+    max_seq_len=4096,
+    head_dim=None,
+    num_mtp_heads=2,
+)
+
 NEMOTRON_MIX_WITH_DEFAULT_VALIDATION = add_validation_sets_to_mixture(
     nemotron_mix,
     default_validation_sets(tokenizer=nemotron_mix.tokenizer),
@@ -220,19 +244,26 @@ _VARIANTS: dict[str, tuple[GrugModelConfig, float, str]] = {
     "baseline": (GRUG_130M_MODEL, 0.0, "grug-mtp-heads-baseline"),
     "k2": (GRUG_130M_MTP_K2, 1.0, "grug-mtp-heads-k2"),
     "k2_low": (GRUG_130M_MTP_K2, 0.3, "grug-mtp-heads-k2-low"),
+    "500m_baseline": (GRUG_500M_MODEL, 0.0, "grug-mtp-heads-500m-baseline"),
+    "500m_k2": (GRUG_500M_MTP_K2, 1.0, "grug-mtp-heads-500m-k2"),
 }
 
 
 def _build_launch_for_variant(variant: str) -> GrugBaseLaunchConfig:
     model_cfg, mtp_lambda, run_id_base = _VARIANTS[variant]
+    is_500m = variant.startswith("500m")
+    steps = 1_000 if is_500m else 2_000
+    batch_size = 256 if is_500m else 512
+    lr = 1.5e-3 if is_500m else 3e-3
+    warmup = 200 if is_500m else 1000
     return GrugBaseLaunchConfig(
         model=versioned(model_cfg),
         data=NEMOTRON_MIX_WITH_DEFAULT_VALIDATION,
         output_path=this_output_path(),
         run_id=_resolve_run_id(run_id_base),
         resources=versioned(_GRUG_MTP_HEADS_RESOURCES),
-        steps=versioned(2_000),
-        batch_size=versioned(512),
+        steps=versioned(steps),
+        batch_size=versioned(batch_size),
         seed=versioned(2),
         mp=versioned("params=float32,compute=bfloat16,output=bfloat16"),
         tracker=WandbConfig(
@@ -244,12 +275,12 @@ def _build_launch_for_variant(variant: str) -> GrugBaseLaunchConfig:
         ),
         optimizer=versioned(
             AdamConfig(
-                learning_rate=3e-3,
+                learning_rate=lr,
                 weight_decay=0.1,
                 lr_schedule="cosine",
                 decay=0.2,
                 min_lr_ratio=0.1,
-                warmup=1000,
+                warmup=warmup,
             )
         ),
         grug_trainer=versioned(
@@ -262,8 +293,8 @@ def _build_launch_for_variant(variant: str) -> GrugBaseLaunchConfig:
         ),
         eval=versioned(
             GrugEvalConfig(
-                eval_batch_size=512,
-                steps_per_eval=1000,
+                eval_batch_size=256 if is_500m else 512,
+                steps_per_eval=500 if is_500m else 1000,
                 max_eval_batches=8,
                 eval_current=True,
                 eval_ema=False,

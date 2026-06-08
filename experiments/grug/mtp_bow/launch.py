@@ -205,21 +205,23 @@ _GRUG_MTP_BOW_RESOURCES = ResourceConfig.with_tpu("v5p-8")
 
 # --- MTP schedule variants (5000 steps) ---
 
-MTP_BASELINE = MtpSchedule(phases=(
-    MtpSchedulePhase(until_step=-1, offsets=(1,), weight_power=1.0),
-))
+MTP_BASELINE = MtpSchedule(phases=(MtpSchedulePhase(until_step=-1, offsets=(1,), weight_power=1.0),))
 
 # r=0.2: 1000 steps MTP, 4000 recovery
-MTP_SHORT = MtpSchedule(phases=(
-    MtpSchedulePhase(until_step=1000, offsets=(1, 2, 3), weight_power=1.0),
-    MtpSchedulePhase(until_step=-1, offsets=(1,), weight_power=1.0),
-))
+MTP_SHORT = MtpSchedule(
+    phases=(
+        MtpSchedulePhase(until_step=1000, offsets=(1, 2, 3), weight_power=1.0),
+        MtpSchedulePhase(until_step=-1, offsets=(1,), weight_power=1.0),
+    )
+)
 
 # r=0.4: 2000 steps MTP, 3000 recovery
-MTP_MEDIUM = MtpSchedule(phases=(
-    MtpSchedulePhase(until_step=2000, offsets=(1, 2, 3), weight_power=1.0),
-    MtpSchedulePhase(until_step=-1, offsets=(1,), weight_power=1.0),
-))
+MTP_MEDIUM = MtpSchedule(
+    phases=(
+        MtpSchedulePhase(until_step=2000, offsets=(1, 2, 3), weight_power=1.0),
+        MtpSchedulePhase(until_step=-1, offsets=(1,), weight_power=1.0),
+    )
+)
 
 _VARIANTS: dict[str, tuple[str, MtpSchedule]] = {
     "baseline": ("grug-mtp-bow-baseline-5k", MTP_BASELINE),

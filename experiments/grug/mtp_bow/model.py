@@ -252,17 +252,13 @@ class Transformer(eqx.Module):
         total_weight_sum = jnp.zeros((), dtype=loss_dtype)
 
         for offset in mtp_offsets:
-            w_i = 1.0 / (offset ** mtp_weight_power)
+            w_i = 1.0 / (offset**mtp_weight_power)
             # Shift labels by offset, padding with zeros from the token_ids tail
             # to preserve sharding (slicing token_ids inherits its PartitionSpec).
-            labels_i = jnp.concatenate(
-                [token_ids[:, offset:], token_ids[:, :offset] * 0], axis=1
-            ).astype(jnp.int32)
+            labels_i = jnp.concatenate([token_ids[:, offset:], token_ids[:, :offset] * 0], axis=1).astype(jnp.int32)
             # Mask out the last `offset` positions (no valid label).
             # Build mask from loss_weight (already sharded) to avoid sharding mismatch.
-            mask_i = jnp.concatenate(
-                [loss_weight[:, offset:] * 0 + 1.0, loss_weight[:, :offset] * 0], axis=1
-            )
+            mask_i = jnp.concatenate([loss_weight[:, offset:] * 0 + 1.0, loss_weight[:, :offset] * 0], axis=1)
             weight_i = loss_weight * mask_i * w_i
 
             loss_i = fused_linear_softmax_cross_entropy_loss(
