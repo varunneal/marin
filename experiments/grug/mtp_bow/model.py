@@ -23,6 +23,8 @@ from levanter.grug.attention import AttentionMask, RotaryConfig, apply_rotary_em
 from levanter.grug.loss import fused_linear_softmax_cross_entropy_loss
 from levanter.grug.sharding import Pbatch, Pembed_vocab, Plm_head, Plogits, unshard
 
+from experiments.grug.mtp_bow.fused_bow_loss import fused_bow_cross_entropy_loss
+
 
 @dataclass(frozen=True)
 class GrugModelConfig:
@@ -223,20 +225,18 @@ class Transformer(eqx.Module):
         mtp_offsets: tuple[int, ...] = (1,),
         mtp_weight_power: float = 1.0,
     ) -> jax.Array:
-        """Compute bag-of-words multi-token prediction loss.
+        """Compute bag-of-words multi-token prediction loss via fused kernel.
 
-        For each offset i in mtp_offsets, predict token at position t+i from
-        hidden state at position t, weighted by 1/i^mtp_weight_power. Positions
-        where the label would be out-of-bounds are masked (zero weight).
+        Single matmul pass regardless of number of offsets. For each offset i,
+        the target at position t is token_{t+i}, weighted by 1/i^power.
+        Positions where any offset would go out-of-bounds are masked.
 
-        When reduction="none", only the first offset (standard NTP) is used and
-        per-position losses are returned (for eval compatibility).
+        When reduction="none", only offset 1 (standard NTP) is used for eval.
         """
         hidden = self(token_ids, mask=mask)
         loss_weight = loss_weight.astype(loss_dtype)
 
         if reduction == "none":
-            # Standard NTP for eval — shift by 1, preserve sharding via slicing.
             labels = jnp.concatenate([token_ids[:, 1:], token_ids[:, :1] * 0], axis=1).astype(jnp.int32)
             return fused_linear_softmax_cross_entropy_loss(
                 hidden,
@@ -248,37 +248,33 @@ class Transformer(eqx.Module):
                 dtype=loss_dtype,
             )
 
-        total_loss = jnp.zeros((), dtype=loss_dtype)
-        total_weight_sum = jnp.zeros((), dtype=loss_dtype)
-
+        # Build [B, S, K] label tensor and [K] weight vector.
+        label_list = []
         for offset in mtp_offsets:
-            w_i = 1.0 / (offset**mtp_weight_power)
-            # Shift labels by offset, padding with zeros from the token_ids tail
-            # to preserve sharding (slicing token_ids inherits its PartitionSpec).
             labels_i = jnp.concatenate([token_ids[:, offset:], token_ids[:, :offset] * 0], axis=1).astype(jnp.int32)
-            # Mask out the last `offset` positions (no valid label).
-            # Build mask from loss_weight (already sharded) to avoid sharding mismatch.
-            mask_i = jnp.concatenate([loss_weight[:, offset:] * 0 + 1.0, loss_weight[:, :offset] * 0], axis=1)
-            weight_i = loss_weight * mask_i * w_i
+            label_list.append(labels_i)
+        labels_k = jnp.stack(label_list, axis=-1)  # [B, S, K]
 
-            loss_i = fused_linear_softmax_cross_entropy_loss(
-                hidden,
-                self.output_proj,
-                labels_i,
-                weight=weight_i,
-                reduction="sum",
-                logsumexp_weight=logsumexp_weight,
-                dtype=loss_dtype,
-            )
-            total_loss = total_loss + loss_i
-            total_weight_sum = total_weight_sum + jnp.sum(weight_i)
+        label_weights = jnp.array(
+            [1.0 / (offset**mtp_weight_power) for offset in mtp_offsets],
+            dtype=loss_dtype,
+        )
 
-        if reduction == "mean":
-            return jnp.where(total_weight_sum != 0, total_loss / total_weight_sum, jnp.zeros_like(total_loss))
-        elif reduction == "sum":
-            return total_loss
-        else:
-            raise ValueError(f"Unknown reduction: {reduction}")
+        # Mask positions where the largest offset goes out of bounds.
+        max_offset = max(mtp_offsets)
+        pos_mask = jnp.concatenate([loss_weight[:, max_offset:] * 0 + 1.0, loss_weight[:, :max_offset] * 0], axis=1)
+        weight = loss_weight * pos_mask
+
+        return fused_bow_cross_entropy_loss(
+            hidden,
+            self.output_proj,
+            labels_k,
+            label_weights=label_weights,
+            weight=weight,
+            reduction=reduction,
+            logsumexp_weight=logsumexp_weight,
+            dtype=loss_dtype,
+        )
 
 
 def _init_weight(key: PRNGKeyArray, shape: tuple[int, ...], std: float) -> Float[Array, "..."]:
