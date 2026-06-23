@@ -191,6 +191,65 @@ def build_tagged_evaluator(
     )
 
 
+def _make_mtp_eval_callback(
+    *,
+    data_config: LmDataConfig,
+    max_seq_len: int,
+    mesh: Mesh,
+    eval_cfg: GrugEvalConfig,
+    mp: jmp.Policy,
+    num_mtp_modules: int,
+):
+    """Build a callback that logs per-depth MTP eval losses."""
+    if num_mtp_modules == 0:
+        return None
+
+    pos = Axis("position", max_seq_len)
+    tagged_eval_sets = data_config.tagged_eval_sets(pos)
+    if len(tagged_eval_sets) == 0:
+        return None
+
+    eval_dataset, _ = tagged_eval_sets[0]
+    batch_axis_resource = eval_cfg.eval_batch_pspec[0]
+    eval_batch = Axis("batch", eval_cfg.eval_batch_size)
+    eval_loader = DataLoader(
+        eval_dataset,
+        eval_batch,
+        max_buffered_batches=8,
+        mesh=mesh,
+        axis_resources={"batch": batch_axis_resource},
+    )
+    max_batches = eval_cfg.max_eval_batches or 4
+
+    @jax.jit
+    def _compute_mtp_losses(model, batch):
+        compute_model = mp.cast_to_compute(model)
+        return compute_model.mtp_losses(
+            batch.tokens,
+            batch.loss_weight,
+            mask=batch.attn_mask,
+        )
+
+    def mtp_eval_callback(step_info):
+        model = step_info.model
+        accum = {}
+        count = 0
+        for batch in eval_loader:
+            if isinstance(batch, LmExample):
+                batch = grug_lm_example_from_named(batch)
+            losses = _compute_mtp_losses(model, batch)
+            for key, val in losses.items():
+                accum[key] = accum.get(key, 0.0) + float(val)
+            count += 1
+            if count >= max_batches:
+                break
+        if count > 0:
+            log_dict = {f"eval_mtp/{key}": val / count for key, val in accum.items()}
+            levanter.tracker.log(log_dict, step=int(step_info.state.step))
+
+    return mtp_eval_callback
+
+
 def _compute_flops(
     *,
     model_config: GrugModelConfig,
@@ -357,6 +416,7 @@ def _make_train_step(
                 reduction="mean",
                 logsumexp_weight=z_loss,
                 mtp_lambda=mtp_lambda,
+                return_depth_losses=True,
             )
 
         backward_flow_stats = None
@@ -364,9 +424,9 @@ def _make_train_step(
             gradient_scale = jnp.sum(jnp.asarray(batch.loss_weight, dtype=jnp.float32))
             with capture_backward_flow(backward_flow_config, gradient_scale=gradient_scale):
                 with levanter.tracker.defer_tracker_for_jit() as backward_flow_stats:
-                    loss, grads = jax.value_and_grad(loss_fn)(state.params)
+                    (loss, depth_losses), grads = jax.value_and_grad(loss_fn, has_aux=True)(state.params)
         else:
-            loss, grads = jax.value_and_grad(loss_fn)(state.params)
+            (loss, depth_losses), grads = jax.value_and_grad(loss_fn, has_aux=True)(state.params)
         updates, opt_state = optimizer.update(grads, state.opt_state, state.params)
         params = optax.apply_updates(state.params, updates)
 
@@ -405,6 +465,8 @@ def _make_train_step(
         )
 
         metrics = {"train/loss": loss}
+        for key, val in depth_losses.items():
+            metrics[f"train/{key}"] = val
         if backward_flow_stats is not None:
             metrics[_BACKWARD_FLOW_METRICS_KEY] = backward_flow_stats
 
@@ -537,6 +599,16 @@ def _run_grug_local(config: GrugRunConfig) -> None:
                     ),
                     every=interval,
                 )
+            mtp_eval_cb = _make_mtp_eval_callback(
+                data_config=config.data,
+                max_seq_len=config.model.max_seq_len,
+                mesh=mesh,
+                eval_cfg=eval_cfg,
+                mp=trainer.mp,
+                num_mtp_modules=config.model.num_mtp_modules,
+            )
+            if mtp_eval_cb is not None:
+                state_callbacks.add_hook(mtp_eval_cb, every=interval or 1000)
 
         last_loss: float | jax.Array = 0.0
         last_step_duration = 0.0

@@ -203,44 +203,48 @@ def train_grug(
 # scheduled). Same object on both sides avoids drift.
 _GRUG_MTP_BOW_RESOURCES = ResourceConfig.with_tpu("v5p-8")
 
-# --- MTP schedule variants (5000 steps) ---
+# --- MTP schedule variants ---
+# Schedule: 30% offsets (1,2,3) | 30% offsets (1,2) | 40% offsets (1,) NTP recovery
 
-MTP_BASELINE = MtpSchedule(phases=(MtpSchedulePhase(until_step=-1, offsets=(1,), weight_power=1.0),))
 
-# r=0.2: 1000 steps MTP, 4000 recovery
-MTP_SHORT = MtpSchedule(
-    phases=(
-        MtpSchedulePhase(until_step=1000, offsets=(1, 2, 3), weight_power=1.0),
-        MtpSchedulePhase(until_step=-1, offsets=(1,), weight_power=1.0),
+def _mtp_decay_schedule(steps: int) -> MtpSchedule:
+    p1 = int(steps * 0.3)
+    p2 = int(steps * 0.6)
+    return MtpSchedule(
+        phases=(
+            MtpSchedulePhase(until_step=p1, offsets=(1, 2, 3), weight_power=1.0),
+            MtpSchedulePhase(until_step=p2, offsets=(1, 2), weight_power=1.0),
+            MtpSchedulePhase(until_step=-1, offsets=(1,), weight_power=1.0),
+        )
     )
-)
-
-# r=0.4: 2000 steps MTP, 3000 recovery
-MTP_MEDIUM = MtpSchedule(
-    phases=(
-        MtpSchedulePhase(until_step=2000, offsets=(1, 2, 3), weight_power=1.0),
-        MtpSchedulePhase(until_step=-1, offsets=(1,), weight_power=1.0),
-    )
-)
-
-_VARIANTS: dict[str, tuple[str, MtpSchedule]] = {
-    "baseline": ("grug-mtp-bow-baseline-5k", MTP_BASELINE),
-    "short": ("grug-mtp-bow-short-5k", MTP_SHORT),
-    "medium": ("grug-mtp-bow-medium-5k", MTP_MEDIUM),
-}
 
 
-def _build_launch_for_variant(variant: str) -> GrugBaseLaunchConfig:
-    run_id_base, mtp_schedule = _VARIANTS[variant]
+_BASELINE_ID = "grug-mtp-bow-baseline"
+_DECAY_ID = "grug-mtp-bow-decay"
+_FLAT_ID = "grug-mtp-bow-flat"
+
+
+def _build_launch_for_variant(variant: str, steps: int = 5_000) -> GrugBaseLaunchConfig:
+    if variant == "baseline":
+        run_id_base = _BASELINE_ID
+        mtp_schedule = MtpSchedule(phases=(MtpSchedulePhase(until_step=-1, offsets=(1,), weight_power=1.0),))
+    elif variant == "decay":
+        run_id_base = _DECAY_ID
+        mtp_schedule = _mtp_decay_schedule(steps)
+    elif variant == "flat":
+        run_id_base = _FLAT_ID
+        mtp_schedule = MtpSchedule(phases=(MtpSchedulePhase(until_step=-1, offsets=(1, 2, 3), weight_power=1.0),))
+    else:
+        raise ValueError(f"Unknown MTP_VARIANT={variant!r}. Choose from: baseline, decay, flat")
     return GrugBaseLaunchConfig(
         model=versioned(GRUG_130M_MODEL),
         data=NEMOTRON_MIX_WITH_DEFAULT_VALIDATION,
         output_path=this_output_path(),
         run_id=_resolve_run_id(run_id_base),
         resources=versioned(_GRUG_MTP_BOW_RESOURCES),
-        steps=versioned(5_000),
+        steps=versioned(steps),
         batch_size=versioned(512),
-        seed=versioned(0),
+        seed=versioned(1),
         mp=versioned("params=float32,compute=bfloat16,output=bfloat16"),
         tracker=WandbConfig(
             project="marin",
@@ -280,8 +284,7 @@ def _build_launch_for_variant(variant: str) -> GrugBaseLaunchConfig:
 
 
 if __name__ == "__main__":
-    variant = os.environ.get("MTP_VARIANT", "short")
-    if variant not in _VARIANTS:
-        raise ValueError(f"Unknown MTP_VARIANT={variant!r}. Choose from: {list(_VARIANTS.keys())}")
-    launch = _build_launch_for_variant(variant)
+    variant = os.environ.get("MTP_VARIANT", "decay")
+    steps = int(os.environ.get("MTP_STEPS", "5000"))
+    launch = _build_launch_for_variant(variant, steps=steps)
     train_grug(name=f"grug/mtp-bow-{variant}", launch=launch)

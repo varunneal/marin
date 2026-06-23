@@ -13,10 +13,9 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import optax
-from optax import tree_utils as otu
-
 from levanter.optim.config import OptimizerConfig
 from levanter.utils.jax_utils import leaf_key_paths
+from optax import tree_utils as otu
 
 
 class PsgdState(NamedTuple):
@@ -42,8 +41,7 @@ def _spectral_norm(A: jax.Array) -> jax.Array:
 def _psgd_update_precond(Q0, Q1, U, v, precond_lr):
     """Update Kronecker preconditioner factors Q0, Q1 in-place style (returns new Q0, Q1)."""
     # balance max absolute values
-    rescale = jnp.sqrt(jnp.maximum(Q1_amax := jnp.max(jnp.abs(Q1)), 1e-30) /
-                       jnp.maximum(jnp.max(jnp.abs(Q0)), 1e-30))
+    rescale = jnp.sqrt(jnp.maximum(jnp.max(jnp.abs(Q1)), 1e-30) / jnp.maximum(jnp.max(jnp.abs(Q0)), 1e-30))
     Q0 = Q0 * rescale
     Q1 = Q1 / rescale
 
@@ -104,9 +102,11 @@ def scale_by_psgd_kron(beta: float = 0.95, precond_lr: float = 1.0, learning_rat
         # momentum with bias correction
         exp_avg = jax.tree.map(
             lambda m, g: beta * m + (1 - beta) * g if g is not None else m,
-            exp_avg, updates, is_leaf=lambda x: x is None,
+            exp_avg,
+            updates,
+            is_leaf=lambda x: x is None,
         )
-        bc = 1.0 - beta ** count
+        bc = 1.0 - beta**count
 
         def _update_one(p, m, q0, q1, subkey):
             if p is None or p.ndim != 2:

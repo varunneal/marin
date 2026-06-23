@@ -38,6 +38,23 @@ def _apply_logit_soft_cap(logits: jax.Array, logit_soft_cap: float | None) -> ja
     return jnp.tanh(logits / logit_soft_cap) * logit_soft_cap
 
 
+def _mask_invalid_tail_block(
+    logits: jax.Array,
+    *,
+    block_idx: jax.Array,
+    num_blocks: int,
+    block_size: int,
+    v_dim: int,
+) -> jax.Array:
+    start = block_idx * block_size
+
+    def mask_tail(logits_to_mask):
+        valid = (start + jnp.arange(block_size)) < v_dim
+        return jnp.where(valid[None, :], logits_to_mask, -jnp.inf)
+
+    return jax.lax.cond(block_idx == num_blocks - 1, mask_tail, lambda logits_to_mask: logits_to_mask, logits)
+
+
 def _batch_axis_spec(x: jax.Array):
     x_type = jax.typeof(x)
     sharding = getattr(x_type, "sharding", None)
@@ -162,7 +179,7 @@ def _normalized_label_weights(label_weights: jax.Array, dtype: jnp.dtype) -> jax
 def _linear_bow_cross_entropy_loss_streaming(
     x: jax.Array,
     labels: jax.Array,
-    label_weights: jax.Array,
+    normalized_label_weights: jax.Array,
     w: jax.Array,
     *,
     block_size: int,
@@ -176,7 +193,7 @@ def _linear_bow_cross_entropy_loss_streaming(
     b_dim = x.shape[0]
     v_dim = w.shape[1]
     out_dtype = jnp.dtype(dtype) if dtype is not None else x.dtype
-    label_weights = _normalized_label_weights(label_weights, out_dtype)
+    normalized_label_weights = normalized_label_weights.astype(out_dtype)
 
     pad = (-v_dim) % block_size
     if pad:
@@ -186,7 +203,8 @@ def _linear_bow_cross_entropy_loss_streaming(
 
     logsumexp_init = jnp.full_like(x.sum(-1), -jnp.inf, dtype=out_dtype)
     label_logit_init = jnp.zeros_like(x.sum(-1), dtype=out_dtype)
-    row_indices = jnp.arange(b_dim)[:, None]
+    row_indices = jnp.arange(b_dim)
+    k_dim = labels.shape[1]
 
     def body(block_idx, state):
         logsumexp, label_logit = state
@@ -198,23 +216,31 @@ def _linear_bow_cross_entropy_loss_streaming(
             w_block,
             (((1,), (0,)), ((), ())),
             precision=precision,
+            preferred_element_type=jnp.float32,
         )
         if dtype is not None:
             logits = logits.astype(dtype)
         logits = _apply_logit_soft_cap(logits, logit_soft_cap)
 
-        valid = (start + jnp.arange(block_size)) < v_dim
-        logits = jnp.where(valid[None, :], logits, -jnp.inf)
+        if pad:
+            logits = _mask_invalid_tail_block(
+                logits,
+                block_idx=block_idx,
+                num_blocks=num_blocks,
+                block_size=block_size,
+                v_dim=v_dim,
+            )
 
         block_lse = jax.nn.logsumexp(logits, axis=-1)
         logsumexp = jnp.logaddexp(logsumexp, block_lse)
 
-        in_block = (labels >= start) & (labels < start + block_size)
-        label_idx = labels - start
-        safe_idx = jnp.where(in_block, label_idx, 0)
-        block_label_logits = logits[row_indices, safe_idx]
-        block_label_logits = jnp.where(in_block, block_label_logits, 0.0)
-        label_logit = label_logit + jnp.sum(block_label_logits * label_weights[None, :], axis=-1)
+        for k_idx in range(k_dim):
+            labels_k = labels[:, k_idx]
+            in_block = (labels_k >= start) & (labels_k < start + block_size)
+            safe_idx = jnp.where(in_block, labels_k - start, 0)
+            block_label_logits = logits[row_indices, safe_idx]
+            block_label_logits = jnp.where(in_block, block_label_logits, 0.0)
+            label_logit = label_logit + block_label_logits * normalized_label_weights[k_idx]
         return logsumexp, label_logit
 
     logsumexp, label_logit = jax.lax.fori_loop(0, num_blocks, body, (logsumexp_init, label_logit_init))
@@ -237,6 +263,8 @@ def _linear_bow_cross_entropy_loss_streaming_fwd(
         raise ValueError(f"batch_block_size must be positive, got {batch_block_size}.")
 
     b_dim, h_dim = x.shape
+    out_dtype = jnp.dtype(dtype) if dtype is not None else x.dtype
+    normalized_label_weights = _normalized_label_weights(label_weights, out_dtype)
     if b_dim % batch_block_size != 0:
         raise ValueError(
             f"batch_block_size must divide batch dimension, got B={b_dim}, batch_block_size={batch_block_size}."
@@ -246,7 +274,7 @@ def _linear_bow_cross_entropy_loss_streaming_fwd(
         return _linear_bow_cross_entropy_loss_streaming(
             x,
             labels,
-            label_weights,
+            normalized_label_weights,
             w,
             block_size=block_size,
             dtype=dtype,
@@ -255,7 +283,6 @@ def _linear_bow_cross_entropy_loss_streaming_fwd(
         )
 
     k_dim = labels.shape[1]
-    out_dtype = jnp.dtype(dtype) if dtype is not None else x.dtype
     loss_init = jnp.zeros((b_dim,), dtype=out_dtype)
     lse_init = jnp.zeros((b_dim,), dtype=out_dtype)
     num_b_blocks = b_dim // batch_block_size
@@ -269,7 +296,7 @@ def _linear_bow_cross_entropy_loss_streaming_fwd(
         loss_block, lse_block = _linear_bow_cross_entropy_loss_streaming(
             x_block,
             labels_block,
-            label_weights,
+            normalized_label_weights,
             w,
             block_size=block_size,
             dtype=dtype,
@@ -281,6 +308,40 @@ def _linear_bow_cross_entropy_loss_streaming_fwd(
         return loss, lse
 
     return jax.lax.fori_loop(0, num_b_blocks, body, (loss_init, lse_init))
+
+
+def _linear_bow_cross_entropy_loss_target_bwd(
+    x: jax.Array,
+    labels: jax.Array,
+    normalized_label_weights: jax.Array,
+    w: jax.Array,
+    dout_loss: jax.Array,
+    *,
+    dtype: jnp.dtype | None,
+    logit_soft_cap: float | None,
+) -> tuple[jax.Array, jax.Array]:
+    target_dtype = jnp.dtype(dtype) if dtype is not None else dout_loss.dtype
+    normalized_label_weights = normalized_label_weights.astype(target_dtype)
+    target_base = -dout_loss.astype(target_dtype)
+    gx = jnp.zeros_like(x)
+    gw = jnp.zeros_like(w)
+
+    for k_idx in range(labels.shape[1]):
+        labels_k = labels[:, k_idx]
+        w_cols = jnp.take(w, labels_k, axis=1).T
+        target_delta = target_base * normalized_label_weights[k_idx]
+
+        if logit_soft_cap is not None:
+            target_logits = jnp.sum(x.astype(jnp.float32) * w_cols.astype(jnp.float32), axis=-1)
+            if dtype is not None:
+                target_logits = target_logits.astype(dtype)
+            tanh_val = jnp.tanh(target_logits / logit_soft_cap)
+            target_delta = target_delta * (1.0 - tanh_val**2).astype(target_dtype)
+
+        gx = gx + (target_delta[:, None] * w_cols.astype(target_dtype)).astype(gx.dtype)
+        gw = gw.at[:, labels_k].add((x.astype(target_dtype).T * target_delta[None, :]).astype(gw.dtype))
+
+    return gx, gw
 
 
 def _linear_bow_cross_entropy_loss_streaming_bwd(
@@ -297,6 +358,7 @@ def _linear_bow_cross_entropy_loss_streaming_bwd(
     batch_block_size: int,
     logit_soft_cap: float | None,
     precision: jax.lax.PrecisionLike,
+    include_lse_cotangent: bool,
 ) -> tuple[jax.Array, jax.Array]:
     if block_size <= 0:
         raise ValueError(f"block_size must be positive, got {block_size}.")
@@ -310,8 +372,7 @@ def _linear_bow_cross_entropy_loss_streaming_bwd(
         )
 
     v_dim = w.shape[1]
-    label_weights = _normalized_label_weights(label_weights, lse.dtype)
-    row_indices = jnp.arange(batch_block_size, dtype=labels.dtype)[:, None]
+    normalized_label_weights = _normalized_label_weights(label_weights, lse.dtype)
 
     pad = (-v_dim) % block_size
     if pad:
@@ -323,27 +384,35 @@ def _linear_bow_cross_entropy_loss_streaming_bwd(
     num_blocks = v_padded // block_size
     lse_dtype = lse.dtype
     dout_loss = dout_loss.astype(lse_dtype)
-    dout_lse = dout_lse.astype(lse_dtype)
+    if include_lse_cotangent:
+        dout_lse = dout_lse.astype(lse_dtype)
+    else:
+        dout_lse = None
+    gx_target, gw_target = _linear_bow_cross_entropy_loss_target_bwd(
+        x,
+        labels,
+        normalized_label_weights,
+        w,
+        dout_loss,
+        dtype=dtype,
+        logit_soft_cap=logit_soft_cap,
+    )
     gx_init = jnp.zeros_like(x)
     gw_init = jnp.zeros((h_dim, v_padded), dtype=w.dtype)
     num_b_blocks = b_dim // batch_block_size
-    k_dim = labels.shape[1]
 
     def body(block_idx, state):
         gx, gw = state
         start = block_idx * block_size
 
         w_block = jax.lax.dynamic_slice(w_padded, (0, start), (h_dim, block_size))
-        valid = (start + jnp.arange(block_size, dtype=labels.dtype)) < v_dim
 
         def batch_body(batch_block_idx, batch_state):
             gx_inner, gw_block = batch_state
             batch_start = batch_block_idx * batch_block_size
             x_block = jax.lax.dynamic_slice(x, (batch_start, 0), (batch_block_size, h_dim))
-            labels_block = jax.lax.dynamic_slice(labels, (batch_start, 0), (batch_block_size, k_dim))
             lse_block = jax.lax.dynamic_slice(lse, (batch_start,), (batch_block_size,))
             dout_loss_block = jax.lax.dynamic_slice(dout_loss, (batch_start,), (batch_block_size,))
-            dout_lse_block = jax.lax.dynamic_slice(dout_lse, (batch_start,), (batch_block_size,))
 
             logits = jax.lax.dot_general(
                 x_block,
@@ -362,18 +431,20 @@ def _linear_bow_cross_entropy_loss_streaming_bwd(
                 logits = tanh_val * logit_soft_cap
                 cap_deriv = (1.0 - tanh_val**2).astype(logits.dtype)
 
-            logits = jnp.where(valid[None, :], logits, -jnp.inf)
+            if pad:
+                logits = _mask_invalid_tail_block(
+                    logits,
+                    block_idx=block_idx,
+                    num_blocks=num_blocks,
+                    block_size=block_size,
+                    v_dim=v_dim,
+                )
             probs = jnp.exp(logits - lse_block[:, None].astype(logits.dtype))
-            delta = (
-                dout_loss_block[:, None].astype(logits.dtype) + dout_lse_block[:, None].astype(logits.dtype)
-            ) * probs
-
-            in_block = (labels_block >= start) & (labels_block < start + block_size)
-            label_idx = labels_block - start
-            safe_idx = jnp.where(in_block, label_idx, 0)
-            target_delta = -dout_loss_block[:, None].astype(logits.dtype) * label_weights[None, :].astype(logits.dtype)
-            target_delta = jnp.where(in_block, target_delta, 0.0)
-            delta = delta.at[row_indices, safe_idx].add(target_delta)
+            delta_scale = dout_loss_block[:, None].astype(logits.dtype)
+            if include_lse_cotangent:
+                dout_lse_block = jax.lax.dynamic_slice(dout_lse, (batch_start,), (batch_block_size,))
+                delta_scale = delta_scale + dout_lse_block[:, None].astype(logits.dtype)
+            delta = delta_scale * probs
             delta = (delta * cap_deriv).astype(logits.dtype)
 
             gx_block = jax.lax.dot_general(
@@ -401,7 +472,7 @@ def _linear_bow_cross_entropy_loss_streaming_bwd(
         return gx, gw
 
     gx, gw = jax.lax.fori_loop(0, num_blocks, body, (gx_init, gw_init))
-    return gx, gw[:, :v_dim]
+    return gx + gx_target, gw[:, :v_dim] + gw_target
 
 
 @partial(jax.custom_vjp, nondiff_argnums=(0, 1, 2, 3, 4))
@@ -465,8 +536,12 @@ def _linear_bow_cross_entropy_loss_streaming_custom_vjp_bwd(
 ) -> tuple[jax.Array, None, None, jax.Array]:
     x, labels, label_weights, w, lse = residuals
     dout_loss, dout_lse = cotangents
+    include_lse_cotangent = not isinstance(dout_lse, jax.custom_derivatives.SymbolicZero)
     dout_loss_arr = _materialize_cotangent(dout_loss, lse)
-    dout_lse_arr = _materialize_cotangent(dout_lse, lse)
+    if include_lse_cotangent:
+        dout_lse_arr = _materialize_cotangent(dout_lse, lse)
+    else:
+        dout_lse_arr = jnp.zeros((), dtype=lse.dtype)
     gx, gw = _linear_bow_cross_entropy_loss_streaming_bwd(
         x,
         labels,
@@ -480,6 +555,7 @@ def _linear_bow_cross_entropy_loss_streaming_custom_vjp_bwd(
         batch_block_size=batch_block_size,
         logit_soft_cap=logit_soft_cap,
         precision=precision,
+        include_lse_cotangent=include_lse_cotangent,
     )
     return gx, None, None, gw
 
@@ -789,4 +865,37 @@ if __name__ == "__main__":
     np.testing.assert_allclose(fused_value, naive_value, rtol=2.0e-5, atol=2.0e-5)
     np.testing.assert_allclose(fused_grads[0], naive_grads[0], rtol=2.0e-5, atol=2.0e-5)
     np.testing.assert_allclose(fused_grads[1], naive_grads[1], rtol=2.0e-5, atol=2.0e-5)
+
+    def fused_scalar_no_z_loss(hidden_arg, lm_head_arg):
+        return fused_bow_cross_entropy_loss(
+            hidden_arg,
+            lm_head_arg,
+            labels,
+            label_weights=label_weights,
+            weight=weight,
+            reduction="mean",
+            logsumexp_weight=None,
+            block_sizes=block_sizes,
+        )
+
+    def naive_scalar_no_z_loss(hidden_arg, lm_head_arg):
+        return _naive_bow_cross_entropy_loss(
+            hidden_arg,
+            lm_head_arg,
+            labels,
+            label_weights=label_weights,
+            weight=weight,
+            reduction="mean",
+            logsumexp_weight=None,
+        )
+
+    fused_value_no_z_loss, fused_grads_no_z_loss = jax.value_and_grad(fused_scalar_no_z_loss, argnums=(0, 1))(
+        hidden, lm_head
+    )
+    naive_value_no_z_loss, naive_grads_no_z_loss = jax.value_and_grad(naive_scalar_no_z_loss, argnums=(0, 1))(
+        hidden, lm_head
+    )
+    np.testing.assert_allclose(fused_value_no_z_loss, naive_value_no_z_loss, rtol=2.0e-5, atol=2.0e-5)
+    np.testing.assert_allclose(fused_grads_no_z_loss[0], naive_grads_no_z_loss[0], rtol=2.0e-5, atol=2.0e-5)
+    np.testing.assert_allclose(fused_grads_no_z_loss[1], naive_grads_no_z_loss[1], rtol=2.0e-5, atol=2.0e-5)
     print("fused_bow_loss self-test passed")

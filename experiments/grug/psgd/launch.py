@@ -17,8 +17,6 @@ from levanter.callbacks.profiler import ProfilerConfig
 from levanter.checkpoint import CheckpointerConfig
 from levanter.data.text import LmDataConfig
 from levanter.optim import OptimizerConfig
-
-from experiments.grug.psgd.optimizer import GrugPsgdKronConfig
 from levanter.tracker import TrackerConfig
 from levanter.tracker.wandb import WandbConfig
 from levanter.trainer import TrainerConfig
@@ -29,6 +27,7 @@ from marin.training.training import temporary_checkpoint_base_path
 
 from experiments.defaults import _submit_train_job, default_validation_sets
 from experiments.grug.psgd.model import GrugModelConfig
+from experiments.grug.psgd.optimizer import GrugPsgdKronConfig
 from experiments.grug.psgd.train import (
     GrugEvalConfig,
     GrugRunConfig,

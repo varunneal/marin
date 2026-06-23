@@ -313,13 +313,18 @@ class Transformer(eqx.Module):
         logsumexp_weight: float | None = None,
         loss_dtype: jnp.dtype = jnp.float32,
         mtp_lambda: float = 0.0,
-    ) -> jax.Array:
+        return_depth_losses: bool = False,
+    ) -> jax.Array | tuple[jax.Array, dict[str, jax.Array]]:
         """Compute the NTP loss plus the DeepSeek sequential MTP loss.
 
         The main model predicts ``t_{i+1}``. MTP module ``k`` (1-indexed) carries the
         depth-``(k-1)`` residual, mixes in ``Emb(t_{i+k})``, runs ``TRM_k``, and predicts
         ``t_{i+k+1}`` through the shared output head. The total objective is
         ``L_NTP + (mtp_lambda / D) * sum_k L_MTP^k``.
+
+        When ``return_depth_losses=True``, returns ``(total_loss, depth_dict)`` where
+        ``depth_dict`` maps ``"ntp"`` and ``"mtp_1"``, ..., ``"mtp_D"`` to per-depth
+        scalar losses (stop-gradiented, safe for use as aux in value_and_grad).
         """
         if mask is None:
             mask = AttentionMask.causal()
@@ -331,7 +336,7 @@ class Transformer(eqx.Module):
         loss_weight_f = loss_weight.astype(loss_dtype)
 
         if reduction == "none":
-            return fused_linear_softmax_cross_entropy_loss(
+            result = fused_linear_softmax_cross_entropy_loss(
                 normed_hidden,
                 self.output_proj,
                 labels,
@@ -340,9 +345,12 @@ class Transformer(eqx.Module):
                 logsumexp_weight=logsumexp_weight,
                 dtype=loss_dtype,
             )
+            if return_depth_losses:
+                return result, {}
+            return result
 
         if mtp_lambda == 0.0 or self.mtp_modules is None:
-            return fused_linear_softmax_cross_entropy_loss(
+            loss = fused_linear_softmax_cross_entropy_loss(
                 normed_hidden,
                 self.output_proj,
                 labels,
@@ -351,6 +359,9 @@ class Transformer(eqx.Module):
                 logsumexp_weight=logsumexp_weight,
                 dtype=loss_dtype,
             )
+            if return_depth_losses:
+                return loss, {"ntp": jax.lax.stop_gradient(loss)}
+            return loss
 
         # Sequential MTP: carry the raw residual through D modules, decoding each
         # depth through the shared output head. One fused CE over [NTP + D depths].
@@ -397,9 +408,78 @@ class Transformer(eqx.Module):
             return numerator / jnp.where(denom != 0, denom, 1.0)
 
         ntp_loss = _depth_mean(0)
+        depth_losses = [_depth_mean(k) for k in range(1, depth + 1)]
         # (1 / D) * sum_k L_MTP^k, faithful to the DeepSeek averaging over depths.
-        mtp_loss = sum(_depth_mean(k) for k in range(1, depth + 1)) / depth
-        return ntp_loss + mtp_lambda * mtp_loss
+        mtp_loss = sum(depth_losses) / depth
+        total_loss = ntp_loss + mtp_lambda * mtp_loss
+
+        if return_depth_losses:
+            depth_dict: dict[str, jax.Array] = {"ntp": jax.lax.stop_gradient(ntp_loss)}
+            for k, dl in enumerate(depth_losses, 1):
+                depth_dict[f"mtp_{k}"] = jax.lax.stop_gradient(dl)
+            return total_loss, depth_dict
+
+        return total_loss
+
+    @named_call
+    def mtp_losses(
+        self,
+        token_ids: Int[Array, "B S"],
+        loss_weight: Float[Array, "B S"],
+        *,
+        mask: AttentionMask | jax.Array | None = None,
+        loss_dtype: jnp.dtype = jnp.float32,
+    ) -> dict[str, jax.Array]:
+        """Compute per-depth losses for monitoring MTP module health.
+
+        Returns a dict with keys "ntp", "mtp_1", ..., "mtp_D" mapping to scalar
+        mean CE losses at each depth. Does not apply mtp_lambda weighting.
+        """
+        if mask is None:
+            mask = AttentionMask.causal()
+
+        raw_hidden = self._trunk(token_ids, mask=mask)
+        normed_hidden = self.final_norm(raw_hidden)
+        labels = jnp.concatenate([token_ids[:, 1:], token_ids[:, :1] * 0], axis=1).astype(jnp.int32)
+        loss_weight_f = loss_weight.astype(loss_dtype)
+
+        ntp_loss = fused_linear_softmax_cross_entropy_loss(
+            normed_hidden,
+            self.output_proj,
+            labels,
+            weight=loss_weight_f,
+            reduction="mean",
+            logsumexp_weight=None,
+            dtype=loss_dtype,
+        )
+        result: dict[str, jax.Array] = {"ntp": ntp_loss}
+
+        if self.mtp_modules is None:
+            return result
+
+        token_embeds = self.token_embed.at[token_ids].get(out_sharding=Pbatch)
+        carried = raw_hidden
+        for k in range(1, self.config.num_mtp_modules + 1):
+            next_embed = jnp.concatenate([token_embeds[:, k:], token_embeds[:, :k] * 0], axis=1)
+            with jax.named_scope(f"mtp_module_{k}"):
+                carried = self.mtp_modules[k - 1](carried, next_embed, mask)
+                depth_hidden = self.final_norm(carried)
+
+            labels_k = jnp.concatenate([token_ids[:, k + 1 :], token_ids[:, : k + 1] * 0], axis=1).astype(jnp.int32)
+            valid_k = jnp.concatenate([loss_weight_f[:, k + 1 :] * 0 + 1.0, loss_weight_f[:, : k + 1] * 0], axis=1)
+
+            depth_loss = fused_linear_softmax_cross_entropy_loss(
+                depth_hidden,
+                self.output_proj,
+                labels_k,
+                weight=loss_weight_f * valid_k,
+                reduction="mean",
+                logsumexp_weight=None,
+                dtype=loss_dtype,
+            )
+            result[f"mtp_{k}"] = depth_loss
+
+        return result
 
 
 def _init_weight(key: PRNGKeyArray, shape: tuple[int, ...], std: float) -> Float[Array, "..."]:

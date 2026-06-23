@@ -77,15 +77,6 @@ def _model_config(*, hidden_dim: int, intermediate_dim: int, num_layers: int, he
     )
 
 
-# 130M trunk; baseline has no MTP modules so inference cost matches the MTP variants.
-GRUG_130M_BASELINE = _model_config(hidden_dim=512, intermediate_dim=1792, num_layers=6, heads=8, num_mtp_modules=0)
-GRUG_130M_MTP_D1 = _model_config(hidden_dim=512, intermediate_dim=1792, num_layers=6, heads=8, num_mtp_modules=1)
-GRUG_130M_MTP_D2 = _model_config(hidden_dim=512, intermediate_dim=1792, num_layers=6, heads=8, num_mtp_modules=2)
-
-# 500M trunk.
-GRUG_500M_BASELINE = _model_config(hidden_dim=1024, intermediate_dim=4096, num_layers=12, heads=16, num_mtp_modules=0)
-GRUG_500M_MTP_D1 = _model_config(hidden_dim=1024, intermediate_dim=4096, num_layers=12, heads=16, num_mtp_modules=1)
-
 NEMOTRON_MIX_WITH_DEFAULT_VALIDATION = add_validation_sets_to_mixture(
     nemotron_mix,
     default_validation_sets(tokenizer=nemotron_mix.tokenizer),
@@ -216,24 +207,26 @@ def train_grug(
 # scheduled). Same object on both sides avoids drift.
 _GRUG_MTP_DEEPSEEK_RESOURCES = ResourceConfig.with_tpu("v5p-8")
 
-# --- Variants: (model_config, mtp_lambda, run_id_suffix) ---
-
-_VARIANTS: dict[str, tuple[GrugModelConfig, float, str]] = {
-    "baseline": (GRUG_130M_BASELINE, 0.0, "grug-mtp-deepseek-baseline"),
-    "d1": (GRUG_130M_MTP_D1, 0.3, "grug-mtp-deepseek-d1"),
-    "d2": (GRUG_130M_MTP_D2, 0.3, "grug-mtp-deepseek-d2"),
-    "500m_baseline": (GRUG_500M_BASELINE, 0.0, "grug-mtp-deepseek-500m-baseline"),
-    "500m_d1": (GRUG_500M_MTP_D1, 0.3, "grug-mtp-deepseek-500m-d1"),
-}
+_MTP_LAMBDA = 0.3
 
 
-def _build_launch_for_variant(variant: str) -> GrugBaseLaunchConfig:
-    model_cfg, mtp_lambda, run_id_base = _VARIANTS[variant]
-    is_500m = variant.startswith("500m")
-    steps = 1_000 if is_500m else 2_000
-    batch_size = 256 if is_500m else 512
-    lr = 1.5e-3 if is_500m else 3e-3
-    warmup = 200 if is_500m else 1000
+def _build_launch(*, num_mtp_modules: int, scale: str = "130m") -> GrugBaseLaunchConfig:
+    if scale == "500m":
+        model_cfg = _model_config(
+            hidden_dim=1024, intermediate_dim=4096, num_layers=12, heads=16, num_mtp_modules=num_mtp_modules
+        )
+        steps, batch_size, lr, warmup = 1_000, 256, 1.5e-3, 200
+        eval_batch_size, steps_per_eval = 256, 500
+    else:
+        model_cfg = _model_config(
+            hidden_dim=512, intermediate_dim=1792, num_layers=6, heads=8, num_mtp_modules=num_mtp_modules
+        )
+        steps, batch_size, lr, warmup = 2_000, 512, 3e-3, 1000
+        eval_batch_size, steps_per_eval = 512, 1000
+
+    mtp_lambda = _MTP_LAMBDA if num_mtp_modules > 0 else 0.0
+    run_id_base = f"grug-mtp-deepseek-{scale}-d{num_mtp_modules}"
+
     return GrugBaseLaunchConfig(
         model=versioned(model_cfg),
         data=NEMOTRON_MIX_WITH_DEFAULT_VALIDATION,
@@ -246,7 +239,7 @@ def _build_launch_for_variant(variant: str) -> GrugBaseLaunchConfig:
         mp=versioned("params=float32,compute=bfloat16,output=bfloat16"),
         tracker=WandbConfig(
             project="marin",
-            tags=["grug", "mtp-deepseek", variant],
+            tags=["grug", "mtp-deepseek", f"d{num_mtp_modules}", scale],
             group="grug-mtp-deepseek",
             name=None,
             replicate_path=this_output_path(),
@@ -271,8 +264,8 @@ def _build_launch_for_variant(variant: str) -> GrugBaseLaunchConfig:
         ),
         eval=versioned(
             GrugEvalConfig(
-                eval_batch_size=256 if is_500m else 512,
-                steps_per_eval=500 if is_500m else 1000,
+                eval_batch_size=eval_batch_size,
+                steps_per_eval=steps_per_eval,
                 max_eval_batches=8,
                 eval_current=True,
                 eval_ema=False,
@@ -282,8 +275,7 @@ def _build_launch_for_variant(variant: str) -> GrugBaseLaunchConfig:
 
 
 if __name__ == "__main__":
-    variant = os.environ.get("MTP_VARIANT", "d1")
-    if variant not in _VARIANTS:
-        raise ValueError(f"Unknown MTP_VARIANT={variant!r}. Choose from: {list(_VARIANTS.keys())}")
-    launch = _build_launch_for_variant(variant)
-    train_grug(name=f"grug/mtp-deepseek-{variant}", launch=launch)
+    depth = int(os.environ.get("MTP_DEPTH", "1"))
+    scale = os.environ.get("MTP_SCALE", "130m")
+    launch = _build_launch(num_mtp_modules=depth, scale=scale)
+    train_grug(name=f"grug/mtp-deepseek-{scale}-d{depth}", launch=launch)

@@ -119,3 +119,42 @@ def test_reduction_none_returns_per_position_next_token_loss(mesh):
         per_pos = model.next_token_loss(tokens, loss_weight, reduction="none", mtp_lambda=0.3)
 
     assert per_pos.shape == (BATCH, SEQ)
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_return_depth_losses(mesh, depth: int):
+    """return_depth_losses=True yields per-depth scalars consistent with the total."""
+    with jax.set_mesh(mesh):
+        model, tokens, loss_weight = _build(depth)
+        total, depth_dict = model.next_token_loss(tokens, loss_weight, mtp_lambda=0.3, return_depth_losses=True)
+
+    assert "ntp" in depth_dict
+    for k in range(1, depth + 1):
+        assert f"mtp_{k}" in depth_dict
+        assert depth_dict[f"mtp_{k}"].shape == ()
+        assert jnp.isfinite(depth_dict[f"mtp_{k}"])
+
+    # Verify total = ntp + 0.3 * mean(mtp depths)
+    mtp_mean = sum(float(depth_dict[f"mtp_{k}"]) for k in range(1, depth + 1)) / depth
+    expected = float(depth_dict["ntp"]) + 0.3 * mtp_mean
+    assert abs(float(total) - expected) < 1e-4
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_mtp_losses_method(mesh, depth: int):
+    """mtp_losses() returns per-depth scalars matching the reference."""
+    with jax.set_mesh(mesh):
+        model, tokens, loss_weight = _build(depth)
+        losses = model.mtp_losses(tokens, loss_weight)
+
+    assert "ntp" in losses
+    for k in range(1, depth + 1):
+        assert f"mtp_{k}" in losses
+        assert losses[f"mtp_{k}"].shape == ()
+        assert jnp.isfinite(losses[f"mtp_{k}"])
+
+    # Should match return_depth_losses values (both compute the same thing)
+    with jax.set_mesh(mesh):
+        _, depth_dict = model.next_token_loss(tokens, loss_weight, mtp_lambda=0.3, return_depth_losses=True)
+    for key in losses:
+        assert abs(float(losses[key]) - float(depth_dict[key])) < 1e-4
